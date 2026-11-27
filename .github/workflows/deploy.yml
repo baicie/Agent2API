@@ -105,7 +105,7 @@ jobs:
 
           "${SSH[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" 'bash -s' -- \
             "${DEPLOY_DIR}" "${COMPOSE_B64}" "${TAG}" "${HOST_PORT}" \
-            "${GITHUB_REPOSITORY_OWNER}" "${GHCR_TOKEN:-}" <<'REMOTE'
+            "${GITHUB_REPOSITORY_OWNER}" "${GHCR_MIRRORS}" <<'REMOTE'
           set -euo pipefail
           RAW_DIR="$1"; B64="$2"; TAG="$3"; PORT="$4"; OWNER="$5"; MIRRORS="${6:-}"
           TOKEN='${{ secrets.GITHUB_TOKEN }}' 
@@ -134,11 +134,26 @@ jobs:
           fi
           candidates+=("${CANONICAL}")
 
+          try_pull() {
+            local ref="$1" out
+            if out=$(timeout 300 "${DOCKER[@]}" pull "${ref}" 2>&1); then
+              echo "==> 拉取成功：${ref}"
+              return 0
+            fi
+            echo "${out}" | tail -3 | sed "s/^/    /"
+            return 1
+          }
+
           PULLED=""
-          for ref in "${candidates[@]}"; do
-            echo "==> docker pull ${ref}"
-            if timeout 240 "${DOCKER[@]}" pull "${ref}" >/dev/null; then PULLED="${ref}"; break; fi
-            echo "    （该源失败或超时，尝试下一个）"
+          for attempt in 1 2 3; do
+            for ref in "${candidates[@]}"; do
+              echo "==> docker pull ${ref}（第 ${attempt} 轮）"
+              if try_pull "${ref}"; then PULLED="${ref}"; break 2; fi
+            done
+            if [[ ${attempt} -lt 3 ]]; then
+              echo "    本轮全部失败，15s 后重试（镜像可能刚推送完成）"
+              sleep 15
+            fi
           done
           if [[ -z "${PULLED}" ]]; then
             echo "::error::所有镜像源都拉取失败：${candidates[*]}"
