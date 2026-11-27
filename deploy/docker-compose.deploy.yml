@@ -1,0 +1,27 @@
+# 服务器侧「镜像型」compose：服务器上不构建，只拉 GHCR 上已发布的镜像。
+#
+# 由 .github/workflows/deploy.yml 在打 v* 标签时构建并推送到：
+#   ghcr.io/<owner>/agent2api:<tag>（同时更新 :latest）
+# 然后以 IMAGE_TAG=<v...> 执行 `docker compose up -d --pull never`。
+#
+# 数据全部落在 ./data 一个卷里（SQLite 库、插件、配置、日志）。
+
+services:
+  agent2api:
+    image: ${IMAGE_REPO:-ghcr.io/baicie/agent2api}:${IMAGE_TAG:-latest}
+    container_name: ${CONTAINER_NAME:-agent2api}
+    restart: unless-stopped
+    ports:
+      # 只绑回环，对外统一走前置 Caddy（https://a2a.moonbyte.top:8443）
+      - "127.0.0.1:${HOST_PORT:-3065}:3065"
+      # 同机 new-api 容器经宿主机网桥访问（与 workbuddy2api 同口径）
+      - "172.20.0.1:${HOST_PORT:-3065}:3065"
+    environment:
+      - TZ=Asia/Shanghai
+      - AGENT2API_ADMIN_USER=${AGENT2API_ADMIN_USER:-}
+      - AGENT2API_ADMIN_PASSWORD=${AGENT2API_ADMIN_PASSWORD:-}
+      - AGENT2API_CAPTCHA_ENABLED=${AGENT2API_CAPTCHA_ENABLED:-1}
+      # 镜像自行管理版本：关掉面板里的容器内自更新入口
+      - AGENT2API_SELF_UPDATE=${AGENT2API_SELF_UPDATE:-0}
+    volumes:
+      - ./data:/data
