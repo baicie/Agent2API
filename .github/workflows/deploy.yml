@@ -1,0 +1,142 @@
+# 打 v* 标签 → 构建镜像 → 推送 GHCR → SSH 到服务器滚动更新。
+#
+# 服务器不需要 git 仓库：compose 文件 base64 单次传过去，凭据只在 runner 的
+# 临时目录里（600），不做 ssh-agent 转发。
+#
+# 需要的仓库 Secrets：
+#   DEPLOY_SSH_PASSWORD   服务器 SSH 密码（未配 DEPLOY_SSH_KEY 时使用）
+#   DEPLOY_SSH_KEY        服务器 SSH 私钥（可选，优先于密码）
+# 可选仓库 Variables：
+#   DEPLOY_HOST / DEPLOY_USER / DEPLOY_PORT / DEPLOY_DIR / HOST_PORT
+
+name: deploy
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/agent2api
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="sha-${GITHUB_SHA::12}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install SSH client
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sshpass >/dev/null
+
+      - name: Deploy over SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_PASSWORD: ${{ secrets.DEPLOY_SSH_PASSWORD }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST || '82.156.234.84' }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER || 'ubuntu' }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '~/agent2api' }}
+          HOST_PORT: ${{ vars.HOST_PORT || '3065' }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          CRED_DIR="${RUNNER_TEMP:-$HOME}"
+          if [[ -n "${SSH_KEY:-}" ]]; then
+            KEY_FILE="${CRED_DIR}/a2a-deploy-key"
+            printf '%s\n' "${SSH_KEY}" > "${KEY_FILE}"; chmod 600 "${KEY_FILE}"
+            SSH=(ssh -i "${KEY_FILE}" -o IdentitiesOnly=yes)
+          else
+            PASS_FILE="${CRED_DIR}/a2a-deploy-pass"
+            printf '%s' "${SSH_PASSWORD}" > "${PASS_FILE}"; chmod 600 "${PASS_FILE}"
+            SSH=(sshpass -f "${PASS_FILE}" ssh)
+          fi
+          SSH+=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -p "${DEPLOY_PORT}")
+
+          COMPOSE_B64="$(base64 < deploy/docker-compose.deploy.yml | tr -d '\n')"
+
+          "${SSH[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" 'bash -s' -- \
+            "${DEPLOY_DIR}" "${COMPOSE_B64}" "${TAG}" "${HOST_PORT}" \
+            "${GITHUB_REPOSITORY_OWNER}" "${GHCR_TOKEN:-}" <<'REMOTE'
+          set -euo pipefail
+          RAW_DIR="$1"; B64="$2"; TAG="$3"; PORT="$4"; OWNER="$5"
+          TOKEN='${{ secrets.GITHUB_TOKEN }}' 
+          DIR="${RAW_DIR/#\~/$HOME}"
+          mkdir -p "${DIR}/data"
+          printf '%s' "${B64}" | base64 -d > "${DIR}/docker-compose.deploy.yml"
+
+          if docker info >/dev/null 2>&1; then DOCKER=(docker); else DOCKER=(sudo -n docker); fi
+
+          IMAGE="ghcr.io/${OWNER}/agent2api"
+          if [[ -n "${TOKEN}" ]]; then
+            printf '%s' "${TOKEN}" | "${DOCKER[@]}" login ghcr.io -u "${OWNER}" --password-stdin >/dev/null
+          fi
+          "${DOCKER[@]}" pull "${IMAGE}:${TAG}" >/dev/null
+
+          cd "${DIR}"
+          ENVV=("IMAGE_REPO=${IMAGE}" "IMAGE_TAG=${TAG}" "HOST_PORT=${PORT}")
+          if [[ "${DOCKER[0]}" == "sudo" ]]; then
+            RUN=(sudo -n env "${ENVV[@]}" docker)
+          else
+            RUN=(env "${ENVV[@]}" docker)
+          fi
+          "${RUN[@]}" compose -f docker-compose.deploy.yml up -d --pull never 2>&1 | tail -3
+
+          for i in $(seq 1 30); do
+            if curl -fsS -m 5 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+              echo "health OK after ${i}s"; exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::容器起来了但 /health 30 次探测都没通过"
+          "${DOCKER[@]}" logs --tail 40 agent2api
+          exit 1
+          REMOTE
+
