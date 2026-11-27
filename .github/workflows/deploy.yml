@@ -85,6 +85,7 @@ jobs:
           DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
           DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '~/agent2api' }}
           HOST_PORT: ${{ vars.HOST_PORT || '3065' }}
+          GHCR_MIRRORS: ${{ vars.GHCR_MIRRORS || 'ghcr.nju.edu.cn' }}
           TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
@@ -106,7 +107,7 @@ jobs:
             "${DEPLOY_DIR}" "${COMPOSE_B64}" "${TAG}" "${HOST_PORT}" \
             "${GITHUB_REPOSITORY_OWNER}" "${GHCR_TOKEN:-}" <<'REMOTE'
           set -euo pipefail
-          RAW_DIR="$1"; B64="$2"; TAG="$3"; PORT="$4"; OWNER="$5"
+          RAW_DIR="$1"; B64="$2"; TAG="$3"; PORT="$4"; OWNER="$5"; MIRRORS="${6:-}"
           TOKEN='${{ secrets.GITHUB_TOKEN }}' 
           DIR="${RAW_DIR/#\~/$HOME}"
           mkdir -p "${DIR}/data"
@@ -115,10 +116,36 @@ jobs:
           if docker info >/dev/null 2>&1; then DOCKER=(docker); else DOCKER=(sudo -n docker); fi
 
           IMAGE="ghcr.io/${OWNER}/agent2api"
+          REPO_PATH="${IMAGE#ghcr.io/}"
+          CANONICAL="${IMAGE}:${TAG}"
           if [[ -n "${TOKEN}" ]]; then
             printf '%s' "${TOKEN}" | "${DOCKER[@]}" login ghcr.io -u "${OWNER}" --password-stdin >/dev/null
           fi
-          "${DOCKER[@]}" pull "${IMAGE}:${TAG}" >/dev/null
+
+          # 直连 ghcr.io 在国内很慢，故优先加速源，全失败才回退直连。
+          # 包是公开的，加速源无需凭据即可拉取。
+          candidates=()
+          if [[ -n "${MIRRORS}" ]]; then
+            IFS=',' read -ra _ms <<< "${MIRRORS}"
+            for m in "${_ms[@]}"; do
+              m="$(printf '%s' "$m" | tr -d '[:space:]')"
+              [[ -n "$m" ]] && candidates+=("${m}/${REPO_PATH}:${TAG}")
+            done
+          fi
+          candidates+=("${CANONICAL}")
+
+          PULLED=""
+          for ref in "${candidates[@]}"; do
+            echo "==> docker pull ${ref}"
+            if timeout 240 "${DOCKER[@]}" pull "${ref}" >/dev/null; then PULLED="${ref}"; break; fi
+            echo "    （该源失败或超时，尝试下一个）"
+          done
+          if [[ -z "${PULLED}" ]]; then
+            echo "::error::所有镜像源都拉取失败：${candidates[*]}"
+            exit 1
+          fi
+          "${DOCKER[@]}" tag "${PULLED}" "${CANONICAL}"
+          echo "==> 镜像就绪：${CANONICAL}（来源 ${PULLED}）"
 
           cd "${DIR}"
           ENVV=("IMAGE_REPO=${IMAGE}" "IMAGE_TAG=${TAG}" "HOST_PORT=${PORT}")
