@@ -93,10 +93,14 @@ pub const PROBE_COOKIE: &str = "agent2api-panel-probe";
 /// 命中「已轮换记录」只会白走一趟重放判定）。**下个大版本删掉**。
 const LEGACY_REFRESH_COOKIE: &str = "agent2api-panel-rt";
 
-/// access token 有效期（短效）
-const ACCESS_TTL: Duration = Duration::from_secs(2 * 3600);
-/// refresh token 有效期（长效）
-const REFRESH_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+/// access token 有效期。
+///
+/// 自建部署下这里就是「多久不用重新登录」：只有 access 会话会落库
+/// （`panelAccessSessions`），refresh 那条链在容器重启后不再可用，所以短效
+/// access 一到期就得重新登录。2 小时对面板日常使用太短，改成 30 天。
+const ACCESS_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+/// refresh token 有效期（长效），比 access 更长，留出自动续期的余量
+const REFRESH_TTL: Duration = Duration::from_secs(90 * 24 * 3600);
 /// 并发轮换的宽限窗：一把 refresh 被合法轮换后的这段时间里，同一把再上来
 /// 按「同一台浏览器的并发续期」处理（见 `rotate_session` 的宽限分支），
 /// 窗外照旧判重放、整链作废。一分钟足够覆盖多标签页同时撞上 access 过期的
